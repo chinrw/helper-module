@@ -182,7 +182,6 @@ in
       type = types.attrsOf types.str;
       default = { };
       example = {
-        ANALYZER_ENGINE = "claude_cli";
         PROXY = "http://127.0.0.1:10809";
       };
       description = "Further server settings that a checkout keeps in .env.";
@@ -191,16 +190,15 @@ in
     environmentFile = mkOption {
       type = types.nullOr types.path;
       default = null;
-      description = "Secrets for the server, such as CLAUDE_CODE_OAUTH_TOKEN.";
+      description = "Secrets for the server, such as optional web search API keys.";
     };
 
     path = mkOption {
       type = types.listOf (types.either types.package types.str);
       default = [ ];
       description = ''
-        Added to the server's PATH. The backend's readiness probes run claude
-        and codex from PATH and gather runs codex from it; the Claude SDK uses
-        the CLI bundled in the package.
+        Added to the server's PATH. The backend's readiness probes and gather
+        both run codex from PATH.
       '';
     };
 
