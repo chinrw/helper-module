@@ -260,6 +260,9 @@ in
         ExecStart = "${profile}/bin/stocks-server";
         Restart = "on-failure";
         RestartSec = "30s";
+        # nix/stocks-server.sh traps SIGTERM to exit 143 so clean deploy restarts
+        # do not record an exit-code failure.
+        SuccessExitStatus = "SIGTERM 143";
       } // lib.optionalAttrs (cfg.environmentFile != null) {
         EnvironmentFile = cfg.environmentFile;
       };
