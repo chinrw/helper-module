@@ -189,13 +189,6 @@ in
       description = "Backend port on 127.0.0.1; put a reverse proxy in front of it.";
     };
 
-    gatherPort = mkOption {
-      type = types.port;
-      default = 5106;
-      visible = false;
-      description = "Deprecated and ignored. The v2 server has no sidecar.";
-    };
-
     allowedOrigins = mkOption {
       type = types.listOf types.str;
       default = [ ];
