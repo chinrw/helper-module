@@ -2,7 +2,7 @@
 # deploy/production branch (scripts/publish-production.sh). A timer polls the
 # branch, downloads a new store path from a binary cache the host already
 # trusts, switches a nix-env profile and restarts the server. Nothing is built
-# on the host. nix/README.md describes the deploy chain.
+# on the host. Keep this module self-contained: CI mirrors it to helper-module.
 {
   config,
   lib,
@@ -21,11 +21,14 @@ let
   # timer stopped no tick switches back to the published package. Then pick
   # the generation with --list-generations, since that run may have added one.
   profile = "${cfg.stateDir}/current";
-  # The backend requires the database's parent directory to be owned by the
-  # service user and closed to everyone else.
+  pinned = !cfg.autoUpdate.enable && cfg.package != null;
+  nixEnv = "${config.nix.package}/bin/nix-env --profile ${lib.escapeShellArg profile}";
+  switchProfile = target: ''
+    ${nixEnv} --set "${target}"
+    ${nixEnv} --delete-generations +${toString cfg.keepGenerations}
+  '';
   dataDir = "${cfg.stateDir}/data";
-  # The pointer line ("<rev> <store path>") whose path the profile holds, for
-  # calibration_snapshot.py. Informational: the updater never reads it.
+  # Informational only. The profile, not this stamp, is authoritative.
   deployedStamp = "${cfg.stateDir}/deployed";
   # "<start|restart> <store path>", written before the profile switch and
   # carried out by the privileged ExecStopPost once the profile holds that
@@ -39,7 +42,7 @@ let
   # its own, which once wedged an updater for 3 days.
   gitSshCommand = lib.concatStringsSep " " [
     "ssh"
-    "-i ${cfg.deployKeyFile}"
+    "-i ${lib.escapeShellArg cfg.deployKeyFile}"
     "-o IdentitiesOnly=yes"
     "-o BatchMode=yes"
     "-o ConnectTimeout=15"
@@ -102,8 +105,7 @@ let
         action=start
       fi
       echo "$action $target" >${pendingRestart}
-      nix-env --profile ${profile} --set "$target"
-      nix-env --profile ${profile} --delete-generations +${toString cfg.keepGenerations}
+      ${switchProfile "$target"}
       echo "$line" >${deployedStamp}
       echo "switched to ''${rev:0:8}, stocks-server $action requested"
     '';
@@ -130,8 +132,37 @@ let
   '';
 in
 {
+  # media-lxc uses the original flat options. Both spellings share one value.
+  imports = [
+    (lib.mkAliasOptionModule [ "services" "stocks" "extraPath" ] [ "services" "stocks" "path" ])
+  ]
+  ++
+    map
+      (
+        name: lib.mkAliasOptionModule [ "services" "stocks" "autoUpdate" name ] [ "services" "stocks" name ]
+      )
+      [
+        "repository"
+        "branch"
+        "deployKeyFile"
+        "keepGenerations"
+      ];
+
   options.services.stocks = {
     enable = lib.mkEnableOption "the stocks server, deployed from the CI's deploy/production branch";
+
+    package = mkOption {
+      type = types.nullOr types.package;
+      default = null;
+      description = "Package to pin in the current profile when automatic updates are off.";
+    };
+
+    autoUpdate.enable = mkOption {
+      type = types.bool;
+      default = cfg.package == null;
+      defaultText = lib.literalExpression "config.services.stocks.package == null";
+      description = "Poll the production branch and switch the current profile.";
+    };
 
     user = mkOption {
       type = types.str;
@@ -149,13 +180,7 @@ in
       type = types.str;
       default = "${config.users.users.${cfg.user}.home}/stocks";
       defaultText = lib.literalExpression ''"''${home of user}/stocks"'';
-      description = ''
-        Holds the profile (current), the database and attachments (data/),
-        and the updater's state. It must not be inside a directory others can
-        write: the backend checks the database's ancestors. Keep its last
-        component `stocks`: calibration_snapshot.py only accepts an instance
-        ending in /stocks/current.
-      '';
+      description = "Private directory for the current profile, database (data/) and updater state.";
     };
 
     port = mkOption {
@@ -167,11 +192,13 @@ in
     gatherPort = mkOption {
       type = types.port;
       default = 5106;
-      description = "Port of the Python gather service on 127.0.0.1.";
+      visible = false;
+      description = "Deprecated and ignored. The v2 server has no sidecar.";
     };
 
     allowedOrigins = mkOption {
       type = types.listOf types.str;
+      default = [ ];
       description = ''
         Origins the reverse proxy serves, such as https://stocks.example.org.
         The backend answers 403 to any Host that is not loopback or one of these.
@@ -190,16 +217,19 @@ in
     environmentFile = mkOption {
       type = types.nullOr types.path;
       default = null;
-      description = "Secrets for the server, such as optional web search API keys.";
+      description = "Secrets for the server, such as COMMANDCODE_API_KEY.";
     };
 
     path = mkOption {
       type = types.listOf (types.either types.package types.str);
       default = [ ];
-      description = ''
-        Added to the server's PATH. The backend's readiness probes and gather
-        both run codex from PATH.
-      '';
+      description = "Additional packages or profile paths for the server, including the Codex CLI.";
+    };
+
+    codexPackage = mkOption {
+      type = types.nullOr types.package;
+      default = null;
+      description = "Optional Codex CLI package to add to the server's PATH.";
     };
 
     repository = mkOption {
@@ -240,17 +270,27 @@ in
       wantedBy = [ "multi-user.target" ];
       # Skipped, not failed, until stocks-update has put a first package in
       # place; the updater then starts it.
-      unitConfig.ConditionPathExists = profile;
-      inherit (cfg) path;
+      unitConfig.ConditionPathExists = lib.mkIf (!pinned) profile;
+      preStart = lib.mkIf pinned ''
+        if [ "$(${pkgs.coreutils}/bin/readlink -e ${lib.escapeShellArg profile} || true)" != "${cfg.package}" ]; then
+          test -x "${cfg.package}/bin/stocks-server"
+          ${switchProfile cfg.package}
+        fi
+      '';
+      path = lib.optional (cfg.codexPackage != null) cfg.codexPackage ++ cfg.path;
       # The AI CLIs reach the model APIs through the host's proxy, if any.
-      environment = config.networking.proxy.envVars // cfg.environment // {
-        PORT = toString cfg.port;
-        GATHER_PORT = toString cfg.gatherPort;
-        # Echoed by /health; calibration_snapshot.py checks for this name.
-        STOCKS_INSTANCE = profile;
-        STOCKS_DB_PATH = "${dataDir}/stocks.db";
-        STOCKS_ALLOWED_ORIGINS = lib.concatStringsSep "," cfg.allowedOrigins;
-      };
+      environment =
+        config.networking.proxy.envVars
+        // {
+          STOCKS_DB_PATH = "${dataDir}/stocks.db";
+        }
+        // cfg.environment
+        // {
+          PORT = toString cfg.port;
+          # /health echoes the profile name, even after a generation switch.
+          STOCKS_INSTANCE = profile;
+          STOCKS_ALLOWED_ORIGINS = lib.concatStringsSep "," cfg.allowedOrigins;
+        };
       serviceConfig = {
         User = cfg.user;
         Group = cfg.group;
@@ -258,33 +298,33 @@ in
         ExecStart = "${profile}/bin/stocks-server";
         Restart = "on-failure";
         RestartSec = "30s";
-        # nix/stocks-server.sh traps SIGTERM to exit 143 so clean deploy restarts
-        # do not record an exit-code failure.
         SuccessExitStatus = "SIGTERM 143";
-      } // lib.optionalAttrs (cfg.environmentFile != null) {
+      }
+      // lib.optionalAttrs (cfg.environmentFile != null) {
         EnvironmentFile = cfg.environmentFile;
       };
     };
 
-    systemd.services.stocks-update = {
+    systemd.services.stocks-update = lib.mkIf cfg.autoUpdate.enable {
       description = "Switch stocks to the package on its ${cfg.branch} branch";
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];
-      environment = config.networking.proxy.envVars // lib.optionalAttrs (cfg.deployKeyFile != null) {
-        GIT_SSH_COMMAND = gitSshCommand;
-      };
+      environment =
+        config.networking.proxy.envVars
+        // lib.optionalAttrs (cfg.deployKeyFile != null) {
+          GIT_SSH_COMMAND = gitSshCommand;
+        };
       serviceConfig = {
         Type = "oneshot";
         User = cfg.user;
         Group = cfg.group;
         ExecStart = lib.getExe updateScript;
         ExecStopPost = "+${restartScript}";
-        # The first download is the whole closure, over a gigabyte.
         TimeoutStartSec = "30min";
       };
     };
 
-    systemd.timers.stocks-update = {
+    systemd.timers.stocks-update = lib.mkIf cfg.autoUpdate.enable {
       description = "Poll the stocks ${cfg.branch} branch";
       wantedBy = [ "timers.target" ];
       timerConfig = {
